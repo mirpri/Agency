@@ -1635,3 +1635,132 @@ def test_interaction_server_socket_is_group_and_world_writable_after_start(tmp_p
         server.stop()
         thread.join(timeout=5)
     assert not uds.exists()  # stop() unlinks it
+
+
+def test_unsupervised_imports_do_not_require_pyseccomp_or_ptrace():
+    import subprocess
+    import sys
+
+    probe = """
+import importlib.abc
+import sys
+
+class BlockPtraceAndSeccomp(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path, target=None):
+        if fullname == "pyseccomp" or fullname.startswith("agency.harness.ptrace"):
+            raise ImportError(f"blocked in test: {fullname}")
+        return None
+
+sys.meta_path.insert(0, BlockPtraceAndSeccomp())
+
+import agency.harness.daemon
+import agency.harness._native_hooks
+import agency.harness.adapters.pty.cli_mode
+import agency.interactive.entry
+"""
+    run = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, timeout=30)
+    assert run.returncode == 0, run.stderr
+
+
+def test_unsupervised_daemon_control_rejects_pause_resume_cpu_affinity_but_allows_cancel(tmp_path):
+    from fastapi.testclient import TestClient
+
+    from agency.configs.agconfig import agentconfig, ptraceconfig
+    from agency.harness.servers.harness_interaction_server import HarnessInteractionServer
+
+    cfg = agconfig(agentconfig(cli_mode=True), ptraceconfig(enabled=False, time_control=False))
+    manager = HarnessManager(
+        str(tmp_path / "sandbox.sock"),
+        str(tmp_path / "host.sock"),
+        "agent-1",
+        "claude_code",
+        agconfig=cfg,
+        harness_api_port=0,
+    )
+    calls = []
+    manager._current_request_id = "req-1"
+    manager._current_control_handle = SimpleNamespace(
+        terminate=lambda: calls.append("terminate"),
+        kill=lambda: calls.append("kill"),
+        _control_snapshot=lambda: {"local_state": "exited"},
+    )
+    server = HarnessInteractionServer(
+        "/unused",
+        lambda _: None,
+        control_handler=manager.control,
+        observation_handler=manager._control_observation,
+    )
+    with TestClient(server.build_app()) as client:
+        for path in ("/control/pause", "/control/resume"):
+            resp = client.post(path)
+            assert resp.status_code == 501
+            assert "unavailable" in resp.json()["error"]
+        aff = client.post("/control/cpu_affinity", json={"cpus": [0]})
+        assert aff.status_code == 501
+        assert "CPU pinning" in aff.json()["error"]
+        cancel = client.post("/control/cancel", json={"request_id": "req-1", "force": False})
+        assert cancel.status_code == 200
+        assert calls == ["terminate"]
+
+
+def test_interaction_client_raises_not_implemented_on_501():
+    import httpx
+
+    client = HarnessInteractionClient("/unused")
+    client._client.close()
+    client._client = httpx.Client(
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(501, json={"error": "unsupported in this mode"})
+        ),
+        base_url="http://local",
+    )
+    try:
+        with pytest.raises(NotImplementedError, match="unsupported in this mode"):
+            client.pause_harness()
+        with pytest.raises(NotImplementedError, match="unsupported in this mode"):
+            client.set_cpu_affinity([0])
+    finally:
+        client.close()
+
+
+def test_unsupervised_daemon_rejects_syscall_hooks():
+    from agency.configs.agconfig import agentconfig, ptraceconfig
+
+    manager = HarnessManager.__new__(HarnessManager)
+    manager._agconfig = agconfig(
+        agentconfig(cli_mode=True), ptraceconfig(enabled=False, time_control=False)
+    )
+    manager._unsupervised = True
+    manager._current_attempt_token = "attempt-one"
+    request = HarnessAttemptRequest(
+        prompt=PromptPayload("", ""),
+        harness="claude_code",
+        attempt_token="attempt-one",
+        syscall_hooked_names=["execve"],
+    )
+    result = manager._run_adapter_request(request)
+    assert result.ok is False
+    assert "syscall_hooks" in result.error_message
+
+
+def test_interaction_server_health_tolerates_missing_proc_self_stat(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from agency.harness.servers import harness_interaction_server as srv_mod
+    from agency.harness.servers.harness_interaction_server import HarnessInteractionServer
+
+    orig_read_text = srv_mod.Path.read_text
+
+    def fake_read_text(self, *args, **kwargs):
+        if str(self) == "/proc/self/stat":
+            raise FileNotFoundError("no /proc on macOS")
+        return orig_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(srv_mod.Path, "read_text", fake_read_text)
+    server = HarnessInteractionServer("/unused", lambda _: None)
+    with TestClient(server.build_app()) as client:
+        resp = client.get("/health")
+    assert resp.status_code == 200
+    assert resp.json() == {"ready": True}
+    assert "X-Agency-Daemon-Pid" in resp.headers
+    assert "X-Agency-Daemon-Start-Ticks" not in resp.headers

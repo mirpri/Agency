@@ -20,9 +20,10 @@ equivalent.
 
 from __future__ import annotations
 
-import os
 import errno
+import importlib.util
 import logging
+import os
 import platform
 import re
 import threading
@@ -84,7 +85,13 @@ def ptrace_available() -> bool:
 
 
 def _probe_ptrace_available() -> bool:
-    if platform.machine() not in ("x86_64", "AMD64"):
+    import sys
+
+    if (
+        not sys.platform.startswith("linux")
+        or platform.machine() not in ("x86_64", "AMD64")
+        or importlib.util.find_spec("pyseccomp") is None
+    ):
         return False
     try:
         from . import _ctypes_defs as pt

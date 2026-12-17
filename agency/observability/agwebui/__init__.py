@@ -271,13 +271,22 @@ class agwebui:
         # Fail fast if the port is already occupied (before creating any dirs).
         import socket
 
+        bind_host = host if host in ("0.0.0.0", "127.0.0.1") else "127.0.0.1"
+        occupied = False
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as _s:
             _s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            if _s.connect_ex(("127.0.0.1", port)) == 0:
-                raise RuntimeError(
-                    f"[agwebui] Port {port} is already in use. "
-                    f"Stop the existing server before starting a new run."
-                )
+            if hasattr(_s, "bind"):
+                try:
+                    _s.bind((bind_host, port))
+                except OSError:
+                    occupied = True
+            else:
+                occupied = _s.connect_ex(("127.0.0.1", port)) == 0
+        if occupied:
+            raise RuntimeError(
+                f"[agwebui] Port {port} is already in use. "
+                f"Stop the existing server before starting a new run."
+            )
 
         if run_dir is None:
             # Same directory every agent()/agteam() already writes its own
