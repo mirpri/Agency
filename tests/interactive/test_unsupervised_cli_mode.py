@@ -11,6 +11,7 @@ import pytest
 
 from agency.harness.adapters.pty.cli_mode import _UnsupervisedCliHandle
 from agency.harness.pins import harness_pins
+from agency.harness.ptrace.supervisor import ptrace_available
 from tests.cli_live.cli_table import COMMAND_OF_HARNESS
 
 from .helpers import (
@@ -156,7 +157,11 @@ def test_unsupervised_cli_session_runs_on_terminal_with_native_hooks(tmp_path, e
     assert len(db_files) == 1
     log_files = list((home / ".local/share/agency/runs").glob("*/logs/interactive-claude-*.log"))
     assert len(log_files) == 1
-    assert "unsupervised CLI mode active" in log_files[0].read_text()
+    log_text = log_files[0].read_text()
+    if enabled_flag == "false" or not ptrace_available():
+        assert "unsupervised CLI mode active" in log_text
+    else:
+        assert "unsupervised CLI mode active" not in log_text
     with sqlite3.connect(db_files[0]) as conn:
         rows = conn.execute(
             "SELECT type, payload FROM events WHERE type IN ('tool_call', 'tool_result')"

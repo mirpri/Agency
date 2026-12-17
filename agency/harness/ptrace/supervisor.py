@@ -68,6 +68,16 @@ class _TraceDecision:
     hidden_devices: "list[str] | None" = None
 
 
+def _host_supports_ptrace_prereqs() -> bool:
+    import sys
+
+    return (
+        sys.platform.startswith("linux")
+        and platform.machine() in ("x86_64", "AMD64")
+        and importlib.util.find_spec("pyseccomp") is not None
+    )
+
+
 def ptrace_available() -> bool:
     """Return True if this host can actually fork a child, PTRACE_TRACEME
     it, and receive its stops -- cached for the process lifetime, mirroring
@@ -75,6 +85,8 @@ def ptrace_available() -> bool:
     sysctl/arch check alone can false-positive (e.g. a stricter LSM policy
     than Yama's ptrace_scope denying it in practice), so the authoritative
     answer is a live smoke test, not just reading a config file."""
+    if not _host_supports_ptrace_prereqs():
+        return False
     global _ptrace_available_cache
     if _ptrace_available_cache is not None:
         return _ptrace_available_cache
@@ -85,13 +97,7 @@ def ptrace_available() -> bool:
 
 
 def _probe_ptrace_available() -> bool:
-    import sys
-
-    if (
-        not sys.platform.startswith("linux")
-        or platform.machine() not in ("x86_64", "AMD64")
-        or importlib.util.find_spec("pyseccomp") is None
-    ):
+    if not _host_supports_ptrace_prereqs():
         return False
     try:
         from . import _ctypes_defs as pt
