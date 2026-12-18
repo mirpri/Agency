@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import errno
 import socket
 import threading
 import uuid
@@ -997,9 +998,9 @@ def test_host_syscall_policy_short_circuits_unhooked_syscalls_by_default():
     "return_value, expected_error",
     [
         (0, None),
-        (-111, "ECONNREFUSED"),
-        (-101, "ENETUNREACH"),
-        (-115, None),  # a non-blocking connect that has started is not a failure
+        (-errno.ECONNREFUSED, "ECONNREFUSED"),
+        (-errno.ENETUNREACH, "ENETUNREACH"),
+        (-errno.EINPROGRESS, None),  # a non-blocking connect that has started is not a failure
         (None, None),
         (-99999, None),  # not an errno: nothing to name
     ],
@@ -1054,12 +1055,14 @@ def test_background_completion_is_sent_only_after_its_admission_was_recorded():
 
     policy = _HostSyscallPolicy(_FakeHostServices(), "attempt-token")
     call_id = policy.check(None, SimpleNamespace(syscall="connect"))[2]
-    policy.check_completion(None, call_id, -111)  # reported while the admission is still running
+    policy.check_completion(
+        None, call_id, -errno.ECONNREFUSED
+    )  # reported while the admission is still running
     assert order == []
 
     release_admission.set()
     assert completed.wait(timeout=5)
-    assert order == ["admitted", ("completed", -111, "ECONNREFUSED")]
+    assert order == ["admitted", ("completed", -errno.ECONNREFUSED, "ECONNREFUSED")]
 
 
 def test_background_completion_is_dropped_when_its_admission_was_never_recorded(monkeypatch):
@@ -1605,12 +1608,13 @@ def test_shutdown_daemon_client_method_returns_false_when_the_daemon_is_gone(tmp
     assert client.shutdown_daemon() is False
 
 
-def test_interaction_server_socket_is_group_and_world_writable_after_start(tmp_path):
+def test_interaction_server_socket_is_group_and_world_writable_after_start():
     """The chmod after start is what lets the ENGINE connect to a daemon-bound
     socket when the daemon runs under a per-agent uid (connect permission on a
     Unix socket is write permission on the inode). Uses a real uvicorn bind:
     the mode is a property of the bind, not of the app."""
     import stat
+    import tempfile
     import threading
     import time
 
@@ -1619,22 +1623,25 @@ def test_interaction_server_socket_is_group_and_world_writable_after_start(tmp_p
     from agency.harness.servers.harness_interaction_server import HarnessInteractionServer
     from agency.utils.serialized_server_construction import build_uvicorn_config
 
-    uds = tmp_path / "daemon.sock"
-    server = HarnessInteractionServer(str(uds), lambda request: None)
-    uv = uvicorn.Server(build_uvicorn_config(server.build_app(), uds=str(uds), log_level="error"))
-    thread = threading.Thread(target=uv.run, daemon=True)
-    thread.start()
-    try:
-        deadline = time.monotonic() + 10
-        while not uv.started and time.monotonic() < deadline:
-            time.sleep(0.02)
-        assert uv.started
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="ag-sock-") as sock_dir:
+        uds = Path(sock_dir) / "daemon.sock"
+        server = HarnessInteractionServer(str(uds), lambda request: None)
+        uv = uvicorn.Server(
+            build_uvicorn_config(server.build_app(), uds=str(uds), log_level="error")
+        )
+        thread = threading.Thread(target=uv.run, daemon=True)
+        thread.start()
+        try:
+            deadline = time.monotonic() + 10
+            while not uv.started and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert uv.started
 
-        assert stat.S_IMODE(uds.stat().st_mode) & 0o666 == 0o666
-    finally:
-        server.stop()
-        thread.join(timeout=5)
-    assert not uds.exists()  # stop() unlinks it
+            assert stat.S_IMODE(uds.stat().st_mode) & 0o666 == 0o666
+        finally:
+            server.stop()
+            thread.join(timeout=5)
+        assert not uds.exists()  # stop() unlinks it
 
 
 def test_unsupervised_imports_do_not_require_pyseccomp_or_ptrace():
